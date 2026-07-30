@@ -131,65 +131,64 @@ func (r *Repository) FindByID(ctx context.Context, id string) (*Payment, error) 
 
 ## 3. Service File — `<module>_service.go`
 
-Implements the gRPC server interface. Contains all business logic.
+Implements the ConnectRPC service handler interface. Contains all business logic.
 
 ```go
 package billing
 
 import (
     "context"
+    "fmt"
+
+    "<appname>/gen/billing/v1"
+    "<appname>/gen/billing/v1/billingv1connect"
     "<appname>/internal/utils"
-    pb "<appname>/pb"
-    "google.golang.org/grpc/codes"
-    "google.golang.org/grpc/status"
+
+    "connectrpc.com/connect"
     "google.golang.org/protobuf/types/known/timestamppb"
 )
 
-// BillingServiceServer implements the gRPC BillingService.
-type BillingServiceServer struct {
-    pb.UnimplementedBillingServiceServer   // ← Embed unimplemented for forward compatibility
+// BillingServer implements billingv1connect.BillingServiceHandler.
+type BillingServer struct {
     repo   *Repository
     logger *utils.SlogLogger
     // ... other dependencies
 }
 
-// NewBillingServiceServer creates a new billing service.
-func NewBillingServiceServer(
+// NewBillingServer creates a new billing service server.
+func NewBillingServer(
     repo *Repository,
     logger *utils.SlogLogger,
-    // ... all dependencies passed explicitly
-) *BillingServiceServer {
-    return &BillingServiceServer{
+) *BillingServer {
+    return &BillingServer{
         repo: repo, logger: logger,
     }
 }
 
-// GetPayment implements pb.BillingServiceServer.
-func (s *BillingServiceServer) GetPayment(ctx context.Context, req *pb.GetPaymentRequest) (*pb.GetPaymentResponse, error) {
-    // 1. Validate input
-    if req.PaymentId == "" {
-        return nil, status.Errorf(codes.InvalidArgument, "paymentId is required")
-    }
-
-    // 2. Call repository
+// GetPayment implements billingv1connect.BillingServiceHandler.
+func (s *BillingServer) GetPayment(
+    ctx context.Context,
+    req *billingv1.GetPaymentRequest,
+) (*billingv1.GetPaymentResponse, error) {
+    // 1. Call repository
     payment, err := s.repo.FindByID(ctx, req.PaymentId)
     if err != nil {
         s.logger.Errorf("Failed to get payment: %v", err)
-        return nil, status.Errorf(codes.Internal, "failed to get payment")
+        return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to get payment"))
     }
     if payment == nil {
-        return nil, status.Errorf(codes.NotFound, "payment not found")
+        return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("payment not found"))
     }
 
-    // 3. Convert to proto and return
-    return &pb.GetPaymentResponse{
+    // 2. Convert to proto and return
+    return &billingv1.GetPaymentResponse{
         Payment: s.paymentToProto(payment),
     }, nil
 }
 
 // paymentToProto converts a domain model to proto message.
-func (s *BillingServiceServer) paymentToProto(p *Payment) *pb.PaymentInfo {
-    return &pb.PaymentInfo{
+func (s *BillingServer) paymentToProto(p *Payment) *billingv1.PaymentInfo {
+    return &billingv1.PaymentInfo{
         Id:        p.ID,
         Status:    p.Status,
         CreatedAt: timestamppb.New(p.CreatedAt),
@@ -198,15 +197,15 @@ func (s *BillingServiceServer) paymentToProto(p *Payment) *pb.PaymentInfo {
 ```
 
 ### Conventions:
-- Struct name: `<Module>ServiceServer`
-- Embeds `pb.Unimplemented<Service>Server` for forward compatibility
-- Constructor: `New<Module>ServiceServer(repo, logger, ...)` with explicit dependency injection
+- Struct name: `<Module>Server`
+- Implements generated `<module>v1connect.<Module>ServiceHandler` interface
+- Constructor: `New<Module>Server(repo, logger, ...)` with explicit dependency injection
 - RPC handler pattern:
-  1. **Validate** — Check required fields, return `codes.InvalidArgument`
-  2. **Execute** — Call repo/business logic
-  3. **Handle errors** — Log + return gRPC status error
-  4. **Convert** — Domain model → proto via private `xxxToProto()` helper
-- Error responses: Always use `status.Errorf(codes.XXX, ...)` (gRPC codes)
+  1. **Validate** — Automatic via `connectrpc.com/validate` interceptor (or manual checks returning `connect.NewError(connect.CodeInvalidArgument, ...)`).
+  2. **Execute** — Call repo/business logic.
+  3. **Handle errors** — Log + return `connect.NewError(code, err)`.
+  4. **Convert** — Domain model → proto via private `xxxToProto()` helper.
+- Error responses: Always use `connect.NewError(connect.CodeXXX, ...)`
 - Nil-safe dependency usage: `if s.email != nil { ... }`
 - Log errors with `s.logger.Errorf(...)` before returning them
 
@@ -214,7 +213,7 @@ func (s *BillingServiceServer) paymentToProto(p *Payment) *pb.PaymentInfo {
 
 ## Registration Flow
 
-In `cmd/register.go`, each module is wired:
+In `cmd/register.go`, each module is wired into standard `net/http.ServeMux`:
 
 ```go
 // 1. Initialize indexes
@@ -225,21 +224,18 @@ if err := billing.InitIndexes(ctx, db); err != nil {
 // 2. Create repository
 billingRepo := billing.NewRepository(db)
 
-// 3. Create service with dependencies
-billingServer := billing.NewBillingServiceServer(billingRepo, subRepo, cfg, logger)
+// 3. Create service server with dependencies
+billingServer := billing.NewBillingServer(billingRepo, logger)
 
-// 4. Register with gRPC server
-pb.RegisterBillingServiceServer(srv, billingServer)
-logger.Info("registered gRPC service", "service", "BillingService")
+// 4. Register with http.ServeMux
+path, handler := billingv1connect.NewBillingServiceHandler(
+    billingServer,
+    connect.WithInterceptors(validate.NewInterceptor()),
+)
+mux.Handle(path, handler)
+logger.Info("registered ConnectRPC service", "service", "BillingService", "path", path)
 ```
 
-In `cmd/gateway.go`, register the HTTP handler:
-
-```go
-if err := pb.RegisterBillingServiceHandlerFromEndpoint(ctx, mux, grpcEndpoint, opts); err != nil {
-    return nil, fmt.Errorf("failed to register BillingService gateway: %w", err)
-}
-```
 
 ---
 

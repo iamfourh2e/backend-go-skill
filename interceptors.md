@@ -1,17 +1,17 @@
 # Interceptor Chain
 
-The gRPC server applies interceptors in a fixed order. Each request passes through all interceptors before reaching the handler.
+ConnectRPC applies interceptors in a fixed order. Each request passes through all interceptors before reaching the handler.
 
-## Unary Interceptor Chain (8 interceptors)
+## Interceptor Chain
 
 ```
 Request ──→ Timeout(30s) ──→ RateLimit ──→ Metrics ──→ RequestID
-         ──→ Recovery ──→ Logging ──→ Auth(JWT+Blacklist) ──→ SubscriptionGuard ──→ Handler
+         ──→ Recovery ──→ Logging ──→ Auth(JWT+Blacklist) ──→ Validate ──→ Handler
 ```
 
 ```go
-// internal/interceptors/chain.go
-grpc.ChainUnaryInterceptor(
+// cmd/register.go
+interceptors := connect.WithInterceptors(
     UnaryTimeoutInterceptor(30*time.Second),
     UnaryRateLimitInterceptor(rl),
     MetricsUnaryInterceptor(),
@@ -19,34 +19,26 @@ grpc.ChainUnaryInterceptor(
     UnaryRecoveryInterceptor(logger),
     UnaryLoggingInterceptor(logger),
     UnaryAuthInterceptor(jwt, tokenBL),
-    subGuard.UnaryInterceptor(),
+    validate.NewInterceptor(), // connectrpc.com/validate
 )
+
+path, handler := greetv1connect.NewGreetServiceHandler(
+    greeter,
+    interceptors,
+)
+mux.Handle(path, handler)
 ```
 
-## Stream Interceptor Chain (5 interceptors)
+## Security Headers & Middleware
+
+Applied to the standard `net/http.ServeMux`:
 
 ```go
-grpc.ChainStreamInterceptor(
-    MetricsStreamInterceptor(),
-    StreamRequestIDInterceptor(),
-    StreamRecoveryInterceptor(logger),
-    StreamLoggingInterceptor(logger),
-    StreamAuthInterceptor(jwt, tokenBL),
-)
-```
-
-> Note: Stream chain omits Timeout, RateLimit, and SubscriptionGuard (streams have their own lifecycle).
-
-## HTTP Middleware Chain (gateway)
-
-Applied to gRPC-Gateway HTTP routes:
-
-```go
-gwHandler = interceptors.HTTPLoggingMiddleware(logger)(gwHandler)
-gwHandler = interceptors.RateLimitMiddleware(rl)(gwHandler)
-gwHandler = interceptors.HTTPRequestIDMiddleware()(gwHandler)
-gwHandler = interceptors.CORSMiddleware(corsOrigins)(gwHandler)
-gwHandler = securityHeadersMiddleware(gwHandler)
+handler = HTTPLoggingMiddleware(logger)(mux)
+handler = RateLimitMiddleware(rl)(handler)
+handler = HTTPRequestIDMiddleware()(handler)
+handler = CORSMiddleware(corsOrigins)(handler)
+handler = securityHeadersMiddleware(handler)
 ```
 
 Security headers added:
@@ -55,7 +47,11 @@ Security headers added:
 - `X-XSS-Protection: 1; mode=block`
 - `Referrer-Policy: strict-origin-when-cross-origin`
 
-## Interceptor Details
+## Connect Interceptor Details
+
+### `validate` (`connectrpc.com/validate`)
+- Runs Protovalidate evaluation on request messages
+- Automatically rejects requests that fail `buf.validate` field rules with `invalid_argument` error code
 
 ### `timeout.go`
 - Applies `context.WithTimeout(ctx, 30s)` to every request
@@ -63,49 +59,40 @@ Security headers added:
 
 ### `ratelimit.go`
 - Token bucket algorithm: 100 RPS, burst 200 (configurable via env)
-- Per-IP for HTTP, global for gRPC
-- Can be disabled via `RATE_LIMIT_DISABLED=true`
+- Rate limiting per IP or token
 
 ### `metrics.go`
-- Prometheus counters: `grpc_requests_total{method, code}`
-- Prometheus histograms: `grpc_request_duration_seconds{method}`
+- Prometheus counters: `rpc_requests_total{procedure, code}`
+- Prometheus histograms: `rpc_request_duration_seconds{procedure}`
 
 ### `requestid.go`
 - Generates UUID if no `x-request-id` header
-- Propagates via context and response metadata
-- Enables request tracing across logs
+- Propagates via context and response headers
 
 ### `recovery.go`
 - Catches panics in handlers
 - Logs stack trace via logger
-- Returns `codes.Internal` to client
+- Returns `connect.CodeInternal` to client
 
 ### `logging.go`
-- Structured logging of method, duration, status code
-- Request/response size tracking
-- Skips health check endpoints for noise reduction
+- Structured logging of procedure, duration, status code
+- Skips health check procedures for noise reduction
 
 ### `auth.go`
-- Extracts `Authorization: Bearer <token>` header
+- Extracts `Authorization: Bearer <token>` header from Connect request spec
 - Validates JWT signature and expiration
-- Checks token against blacklist (in-memory)
+- Checks token against blacklist
 - Sets `UserIDKey`, `RoleKey`, `EmailKey` in context
-- **Public methods** (skip auth): Login, Register, ForgotPassword, VerifyEmail, etc.
-- **Admin methods**: require `admin` or `super_admin` role
-- **Super admin methods**: require `super_admin` role only
-
-### `subscription_guard.go`
-- Enforces subscription tier access per RPC
-- Uses a `SubscriptionChecker` interface (injected post-init)
-- Checks branch subscription status from context
-- Returns `codes.FailedPrecondition` for expired subscriptions
+- **Public procedures** (skip auth): Login, Register, ForgotPassword, etc.
+- **Admin procedures**: require `admin` or `super_admin` role
 
 ## Auth Context Keys
 
-After auth interceptor, these values are available via context:
+After auth interceptor, these values are available via procedure context:
 
 ```go
 userID := ctx.Value(interceptors.UserIDKey).(string)
 role   := ctx.Value(interceptors.RoleKey).(string)
 email  := ctx.Value(interceptors.EmailKey).(string)
 ```
+

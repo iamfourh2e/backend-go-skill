@@ -1,31 +1,21 @@
 # Protocol Buffers & Buf
 
-This backend uses **Buf CLI v2** for proto management — linting, dependency resolution, and code generation across Go and Dart.
+This backend uses **Buf CLI v2** for proto management — linting, dependency resolution, and ConnectRPC code generation across Go and web/mobile clients.
 
 ## Config Files
 
 ```
 <appname>/
 ├── buf.yaml              # Module config: deps, lint rules, breaking rules
-├── buf.gen.yaml          # Go code generation (pb/, docs/swagger/)
+├── buf.gen.yaml          # Go ConnectRPC code generation (gen/)
 ├── buf.lock              # Locked dependency versions (DO NOT EDIT)
 ├── proto/                # Source proto files (11 services)
-│   ├── auth.proto
-│   ├── billing.proto
-│   ├── businesstype.proto
-│   ├── company.proto
-│   ├── coupon.proto
-│   ├── currency.proto
-│   ├── health.proto
-│   ├── notification.proto
-│   ├── role.proto
-│   ├── subscription.proto
-│   └── activity.proto
-├── pb/                   # Generated Go code (DO NOT EDIT)
-│   ├── *.pb.go           # Message types
-│   ├── *_grpc.pb.go      # gRPC server/client interfaces
-│   └── *.pb.gw.go        # gRPC-Gateway HTTP handlers
-└── docs/swagger/         # Generated OpenAPI v2 specs
+│   └── greet/v1/greet.proto
+└── gen/                  # Generated Go code (DO NOT EDIT)
+    └── greet/v1/
+        ├── greet.pb.go               # Message types (protoc-gen-go)
+        └── greetv1connect/
+            └── greet.connect.go      # Handlers & clients (protoc-gen-connect-go)
 ```
 
 ### `buf.yaml` — Module Configuration
@@ -35,8 +25,6 @@ version: v2
 modules:
   - path: proto             # Proto source directory
 deps:
-  - buf.build/googleapis/googleapis       # google.api.http annotations
-  - buf.build/grpc-ecosystem/grpc-gateway # openapiv2 swagger annotations
   - buf.build/bufbuild/protovalidate      # buf.validate field rules
 lint:
   use:
@@ -44,12 +32,9 @@ lint:
   except:
     - FIELD_LOWER_SNAKE_CASE         # We use camelCase in some fields
     - PACKAGE_DIRECTORY_MATCH        # Package ≠ directory for flat layout
-    - PACKAGE_VERSION_SUFFIX         # No v1/ versioning (yet)
     - RPC_REQUEST_STANDARD_NAME      # Shared request types across RPCs
     - RPC_RESPONSE_STANDARD_NAME     # Shared response types across RPCs
-    - PACKAGE_SAME_DIRECTORY         # Multiple packages in proto/
     - RPC_REQUEST_RESPONSE_UNIQUE    # Some RPCs share message types
-    - DIRECTORY_SAME_PACKAGE         # All protos in flat proto/ dir
 breaking:
   use:
     - FILE                           # FILE-level breaking change detection
@@ -60,115 +45,67 @@ breaking:
 ```yaml
 version: v2
 plugins:
-  # Go message types → pb/*.pb.go
-  - remote: buf.build/protocolbuffers/go
-    out: pb
+  # Go message types → gen/*.pb.go
+  - local: [go, tool, protoc-gen-go]
+    out: gen
     opt: paths=source_relative
 
-  # gRPC server/client interfaces → pb/*_grpc.pb.go
-  - remote: buf.build/grpc/go
-    out: pb
-    opt: paths=source_relative
-
-  # gRPC-Gateway HTTP handlers → pb/*.pb.gw.go
-  - remote: buf.build/grpc-ecosystem/gateway
-    out: pb
-    opt: paths=source_relative
-
-  # OpenAPI v2 specs → docs/swagger/*.json
-  - remote: buf.build/grpc-ecosystem/openapiv2
-    out: docs/swagger
-```
-
-### Mobile — `mobile/buf.gen.dart.yaml`
-
-Separate config for Dart proto generation:
-
-```yaml
-version: v2
-plugins:
-  - remote: buf.build/protocolbuffers/dart
-    out: lib/pb
+  # ConnectRPC server handlers & clients → gen/*connect/*.connect.go
+  - local: [go, tool, protoc-gen-connect-go]
+    out: gen
     opt:
-      - grpc
+      - paths=source_relative
+      - simple
+managed:
+  enabled: true
+  override:
+    - file_option: go_package_prefix
+      value: <appname>/gen
+  disable:
+    - file_option: go_package
+      module: buf.build/bufbuild/protovalidate
 ```
+
+---
 
 ## Generated Output
 
-Per proto file, **3 Go files** are generated:
+Per proto file, **2 Go artifacts** are generated:
 
 | File | Plugin | Contents |
 |---|---|---|
-| `<service>.pb.go` | `protocolbuffers/go` | Message types, enums, marshal/unmarshal |
-| `<service>_grpc.pb.go` | `grpc/go` | Server interface, client stub, registration func |
-| `<service>.pb.gw.go` | `grpc-ecosystem/gateway` | HTTP handler, path mapping, request/response conversion |
-
-**Total**: 33 generated files in `pb/` (11 services × 3 files)
+| `<service>.pb.go` | `protoc-gen-go` | Message types, enums, marshal/unmarshal |
+| `<service>v1connect/<service>.connect.go` | `protoc-gen-connect-go` | Handler interface, client stub, HTTP route path (`New<Service>Handler`, `New<Service>Client`) |
 
 ---
 
 ## Proto File Structure
 
-Every proto file follows a consistent template:
+Every proto file follows a consistent template with Protovalidate:
 
 ```protobuf
 syntax = "proto3";
 
-package <module>;                              // Module-level package
+package greet.v1;
 
-option go_package = "<appname>/pb;pb";           // All Go code → pb package
-
-// ── Imports ─────────────────────────────────────────────────────────────
 import "buf/validate/validate.proto";          // Field validation rules
-import "google/api/annotations.proto";         // HTTP route mapping
 import "google/protobuf/timestamp.proto";      // Timestamp type
-import "protoc-gen-openapiv2/options/annotations.proto";  // Swagger docs
-
-// ── Swagger Metadata ────────────────────────────────────────────────────
-option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_swagger) = {
-  info: {
-    title: "<Service> API";
-    version: "1.0";
-    description: "...";
-    contact: { name: "<Team Name>"; email: "support@example.com"; };
-  };
-  tags: { name: "<Tag>"; description: "..."; };
-  schemes: [HTTP, HTTPS];
-  consumes: "application/json";
-  produces: "application/json";
-  security_definitions: {
-    security: {
-      key: "BearerAuth";
-      value: { type: TYPE_API_KEY; in: IN_HEADER; name: "Authorization"; };
-    }
-  };
-  security: { security_requirement: { key: "BearerAuth"; value: {}; } };
-};
 
 // ── Service ─────────────────────────────────────────────────────────────
-service <Module>Service {
-  rpc <Method>(<Request>) returns (<Response>) {
-    option (google.api.http) = { get: "/v1/<resource>/{id}" };
-    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
-      summary: "..."; description: "..."; tags: "<Tag>";
-    };
-  }
-}
-
-// ── Shared Messages (Info types) ────────────────────────────────────────
-message <Resource>Info {
-  string id = 1;
-  // ... fields with swagger annotations
-  google.protobuf.Timestamp createdAt = N;
+service GreetService {
+  rpc Greet(GreetRequest) returns (GreetResponse) {}
 }
 
 // ── Request / Response Messages ─────────────────────────────────────────
-message <Method>Request {
-  string id = 1 [(buf.validate.field).string.min_len = 1];
+message GreetRequest {
+  string name = 1 [(buf.validate.field).string = {
+    min_len: 1,
+    max_len: 50
+  }];
 }
-message <Method>Response {
-  <Resource>Info <resource> = 1;
-  string message = 2;
+
+message GreetResponse {
+  string greeting = 1;
 }
 ```
 
@@ -176,40 +113,13 @@ message <Method>Response {
 
 ## Conventions
 
-### Package & Go Package
-
-```protobuf
-package billing;                        // Proto package = module name
-option go_package = "<appname>/pb;pb";    // All services share one Go package
-```
-
-All 11 services generate into the **same `pb` package** — no sub-packages.
-
-### HTTP Route Mapping
-
-```protobuf
-option (google.api.http) = {
-  // GET with path params
-  get: "/companies/{companyId}/branches/{branchId}/activities"
-
-  // POST with body
-  post: "/companies/{companyId}/branches/{branchId}/payments"
-  body: "*"
-};
-```
-
-Route patterns:
-- Resource-based: `/companies/{companyId}/branches/{branchId}/...`
-- Action-based: `/payments/{paymentId}/cancel`
-- Nested: parent → child hierarchy in URL
-
 ### Field Validation (buf.validate)
 
 ```protobuf
 // Required string (min length)
 string id = 1 [(buf.validate.field).string.min_len = 1];
 
-// Enum-like validation
+// String enum-like validation
 string plan = 2 [(buf.validate.field).string = {in: ["monthly", "semi_annual", "annual"]}];
 
 // Range validation
@@ -217,32 +127,13 @@ int32 page = 3 [(buf.validate.field).int32.gte = 0];
 int32 pageSize = 4 [(buf.validate.field).int32 = {gte: 0, lte: 50}];
 ```
 
-### Swagger Field Documentation
-
-```protobuf
-string status = 6 [(grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
-  description: "Status: pending, completed, failed, expired, cancelled"
-}];
-```
-
-### Public Endpoints (no auth)
-
-```protobuf
-option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
-  summary: "Health check";
-  security: {};  // Empty security = public
-};
-```
-
 ### Server Streaming
 
 ```protobuf
-rpc WatchPaymentStatus(WatchPaymentStatusRequest) returns (stream PaymentStatusEvent) {
-  option (google.api.http) = { get: "/payments/{paymentId}/watch" };
-};
+rpc WatchPaymentStatus(WatchPaymentStatusRequest) returns (stream PaymentStatusEvent) {}
 ```
 
-Over HTTP gateway, streaming RPCs return **newline-delimited JSON chunks** (chunked transfer encoding).
+Over ConnectRPC, streaming RPCs are natively handled over HTTP/1.1 or HTTP/2 using standard chunked responses or server-sent events.
 
 ### Pagination Pattern
 
@@ -269,17 +160,71 @@ message ListResponse {
 | Info message (shared) | `PaymentInfo`, `SubscriptionInfo`, `ActivityEntry` |
 | Request | `CreatePaymentRequest`, `GetPaymentRequest` |
 | Response | `CreatePaymentResponse`, `GetPaymentResponse` |
-| Embedded data | `KHQRData` (nested in PaymentInfo) |
 | Stream event | `PaymentStatusEvent` |
+
+---
+
+## Client Invocation (Connect vs Pure gRPC)
+
+ConnectRPC generated clients (`New<Service>Client`) can make calls using either Connect protocol or pure gRPC protocol out of the box using standard Go `http.Client`:
+
+```go
+package main
+
+import (
+    "context"
+    "log"
+    "net/http"
+
+    greetv1 "<appname>/gen/greet/v1"
+    "<appname>/gen/greet/v1/greetv1connect"
+
+    "connectrpc.com/connect"
+)
+
+func main() {
+    ctx := context.Background()
+
+    // ── 1. Default Connect Protocol Client ──────────────────────────────────
+    connectClient := greetv1connect.NewGreetServiceClient(
+        http.DefaultClient,
+        "http://localhost:8080",
+    )
+    res, err := connectClient.Greet(ctx, &greetv1.GreetRequest{Name: "Jane"})
+    if err != nil {
+        log.Fatal(err)
+    }
+    log.Println("Connect Response:", res.Greeting)
+
+    // ── 2. Pure gRPC Protocol Client ────────────────────────────────────────
+    grpcClient := greetv1connect.NewGreetServiceClient(
+        http.DefaultClient,
+        "http://localhost:8080",
+        connect.WithGRPC(), // Forces pure gRPC wire protocol
+    )
+    res, err = grpcClient.Greet(ctx, &greetv1.GreetRequest{Name: "Jane"})
+    if err != nil {
+        log.Fatal(err)
+    }
+    log.Println("Pure gRPC Response:", res.Greeting)
+}
+```
 
 ---
 
 ## Commands
 
 ```bash
+# Install tool binaries in current Go module
+go get -tool google.golang.org/protobuf/cmd/protoc-gen-go@latest
+go get -tool connectrpc.com/connect/cmd/protoc-gen-connect-go@latest
+go get connectrpc.com/connect
+go get connectrpc.com/validate
+go get buf.build/go/protovalidate
+
 # Full regeneration (clean → generate)
 make proto
-# Equivalent to: rm -rf pb docs/swagger && mkdir -p pb docs/swagger && buf dep update && buf generate
+# Equivalent to: rm -rf gen && buf dep update && buf generate
 
 # Lint proto files
 buf lint
@@ -290,26 +235,21 @@ buf breaking --against '.git#branch=main'
 # Update deps lock file
 buf dep update
 
-# Generate only (without clean)
-buf generate
+# Test Connect protocol with buf curl
+buf curl --schema ./greet/v1/greet.proto \
+  --data '{"name": "Jane"}' \
+  http://localhost:8080/greet.v1.GreetService/Greet
 
-# Format proto files
-buf format -w
+# Test pure gRPC protocol with buf curl
+buf curl --schema ./greet/v1/greet.proto \
+  --protocol grpc --http2-prior-knowledge \
+  --data '{"name": "Jane"}' \
+  http://localhost:8080/greet.v1.GreetService/Greet
+
+# Test standard HTTP JSON client (cURL / Postman / fetch)
+curl --header "Content-Type: application/json" \
+  --data '{"name": "Jane"}' \
+  http://localhost:8080/greet.v1.GreetService/Greet
 ```
 
-## RPC Count Summary
 
-| Proto File | Service | RPCs | Streaming |
-|---|---|---|---|
-| `auth.proto` | AuthService | 32 | — |
-| `company.proto` | CompanyService | 21 | — |
-| `businesstype.proto` | BusinessTypeService | 9 | — |
-| `billing.proto` | BillingService | 7 | 1 (WatchPaymentStatus) |
-| `coupon.proto` | CouponService | 7 | — |
-| `role.proto` | RoleService | 6 | — |
-| `subscription.proto` | SubscriptionService | 4 | — |
-| `notification.proto` | NotificationService | 4 | — |
-| `health.proto` | HealthService | 3 | — |
-| `currency.proto` | CurrencyService | 3 | — |
-| `activity.proto` | ActivityService | 1 | — |
-| **Total** | **11 services** | **97** | **1** |

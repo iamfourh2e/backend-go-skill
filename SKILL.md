@@ -1,21 +1,22 @@
 ---
 name: backend-go
-description: Go gRPC backend patterns for a multi-tenant SaaS platform. Supports MongoDB and PostgreSQL — detect which database the user mentions and apply the matching patterns from database-patterns.md. Default to MongoDB if unspecified.
+description: Go ConnectRPC backend patterns for a multi-tenant SaaS platform. Supports MongoDB and PostgreSQL — detect which database the user mentions and apply the matching patterns from database-patterns.md. Default to MongoDB if unspecified.
 ---
 
 # Backend Go Skill
 
-Comprehensive guide for working with a **Go gRPC backend** — a multi-tenant SaaS platform using the Repository-Service pattern with modular business domains, shared utility packages, and a gRPC-Gateway HTTP bridge.
+Comprehensive guide for working with a **Go ConnectRPC backend** — a multi-tenant SaaS platform using the Repository-Service pattern with modular business domains, shared utility packages, and standard `net/http` routing supporting Connect, gRPC, and gRPC-Web protocols natively.
 
 ## Tech Stack
 
 | Layer | Technology | Version |
 |---|---|---|
 | Language | Go | 1.22+ |
-| Transport | gRPC + gRPC-Gateway | grpc v1.71, gateway v2.26 |
+| Transport | ConnectRPC | connectrpc.com/connect v1.18+ |
 | Database | MongoDB | Driver v1.17 |
 | Database *(alt)* | PostgreSQL | pgx v5 / sqlx |
 | Proto | Protocol Buffers v3 | Buf CLI v2 |
+| Validation | Protovalidate | connectrpc.com/validate |
 | Auth | JWT (golang-jwt v5) | Access + Refresh |
 | Metrics | Prometheus | client_golang v1.20 |
 | WebSocket | Gorilla WebSocket | v1.5 |
@@ -57,28 +58,40 @@ Modules vary per project. Each module follows the same 3-file layout with an `In
 
 | File | Purpose |
 |---|---|
-| `cmd/main.go` | Server bootstrap — config, DB, utilities, gRPC server, HTTP gateway, cron, shutdown |
-| `cmd/register.go` | Module dependency wiring — creates repos, services, registers gRPC servers |
-| `cmd/gateway.go` | HTTP gateway — gRPC-Gateway mux, CORS, OAuth routes, WebSocket, health endpoints |
+| `cmd/main.go` | Server bootstrap — config, DB, utilities, Connect RPC server, HTTP mux, cron, shutdown |
+| `cmd/register.go` | Module dependency wiring — creates repos, services, registers Connect handlers with `http.ServeMux` |
 | `cmd/seed/main.go` | Database seeder (standalone) |
 
 ## Ports
 
 | Port | Protocol | Purpose |
 |---|---|---|
-| `8080` | HTTP | gRPC-Gateway REST API |
-| `50050` | gRPC | Native gRPC |
+| `8080` | HTTP / HTTP/2 (h2c) | ConnectRPC API (Connect, gRPC, gRPC-Web, and JSON REST) |
 | `9090` | HTTP | Prometheus metrics |
+
+## Multi-Protocol Support
+
+ConnectRPC handlers mounted on `http.ServeMux` automatically support three wire protocols on a single port (`:8080`):
+
+| Protocol | Transport | Clients / Tools | Usage |
+|---|---|---|---|
+| **Connect Protocol** | HTTP/1.1 or HTTP/2 | Connect Go client, `buf curl`, Web browsers | Default lightweight protocol for web & microservices |
+| **Pure gRPC** | HTTP/2 (h2c / TLS) | `grpc-go`, `grpcurl`, `buf curl --protocol grpc` | Interoperable with native gRPC backends and tools |
+| **gRPC-Web** | HTTP/1.1 or HTTP/2 | `grpc-web` JS/TS frontends | Direct browser calls without Envoy proxy |
+| **HTTP JSON REST** | HTTP/1.1 POST | `curl`, Postman, standard HTTP clients | Simple JSON payloads with `Content-Type: application/json` |
 
 ## Key Patterns
 
-1. **Repository-Service** — Every module follows `<module>.go` (types) → `<module>_repo.go` (data access) → `<module>_service.go` (business logic + gRPC handlers)
+1. **Repository-Service** — Every module follows `<module>.go` (types) → `<module>_repo.go` (data access) → `<module>_service.go` (business logic + Connect RPC handlers)
 2. **Constructor injection** — All dependencies passed explicitly, nil-safe
-3. **gRPC-first** — Proto is source of truth; HTTP is auto-generated via gateway
-4. **Interceptor chain** — 8 unary + 5 stream interceptors for cross-cutting concerns
-5. **Graceful shutdown** — `ShutdownCoordinator` manages ordered teardown of components
-6. **Versioned migrations** — `MigrationRunner` (MongoDB) or `golang-migrate` (PostgreSQL) with sequential version numbers
-7. **Event-driven side effects** — `EventBus` for decoupled reactions to user actions
-8. **Feature flags** — DB-backed with 30s in-memory refresh
-9. **Generic pagination** — `database.Paginate[T]()` for typed paginated queries
-10. **DB-agnostic repositories** — The Repository interface is the same regardless of whether the backing store is MongoDB or PostgreSQL; only the implementation changes
+3. **Proto-first** — Proto is source of truth; Connect handlers and clients generated via `protoc-gen-connect-go`
+4. **Single HTTP Multiplexer** — ConnectRPC handlers mount directly into Go stdlib `net/http.ServeMux` with h2c / `http.Protocols`
+5. **Interceptor chain** — Connect interceptors for cross-cutting concerns (`connect.WithInterceptors`, `connectrpc.com/validate`)
+6. **Graceful shutdown** — `ShutdownCoordinator` manages ordered teardown of components
+7. **Versioned migrations** — `MigrationRunner` (MongoDB) or `golang-migrate` (PostgreSQL) with sequential version numbers
+8. **Event-driven side effects** — `EventBus` for decoupled reactions to user actions
+9. **Feature flags** — DB-backed with 30s in-memory refresh
+10. **Generic pagination** — `database.Paginate[T]()` for typed paginated queries
+11. **DB-agnostic repositories** — The Repository interface is the same regardless of whether the backing store is MongoDB or PostgreSQL; only the implementation changes
+
+
